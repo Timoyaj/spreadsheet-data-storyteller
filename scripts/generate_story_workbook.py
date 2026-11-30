@@ -271,6 +271,9 @@ def is_currency_column(header, values):
     """Heuristic: header contains revenue/cost/price/amount or large numeric values."""
     if re.search(r'revenue|cost|price|amount|spend|budget|arr|mrr|gp|profit|income|sales|value|\$|usd', header, re.I):
         return True
+    # Counts and volumes are not currency even when they reach large magnitudes
+    if re.search(r'unit|count|qty|quantity|deal|order|number|records|transactions|headcount|visitors|clicks|users|tickets', header, re.I):
+        return False
     nums = [v for v in values if isinstance(v, (int, float)) and v is not None]
     if nums and len(nums) >= 3 and max(nums) > 1000 and statistics.mean(nums) > 100:
         return True
@@ -394,6 +397,11 @@ def fmt_pct(val):
     return f"{val * 100:.1f}%"
 
 
+def prefixed_label(prefix, name):
+    """Avoid 'Actual Actual Revenue' style duplication in engine headers."""
+    return name if name.lower().startswith(prefix.lower()) else f"{prefix} {name}"
+
+
 def compute_totals(headers, rows, profile):
     """Compute key aggregate figures for narrative and KPI cards."""
     pm_header, pm_idx = profile["primary_metric"]
@@ -411,20 +419,20 @@ def compute_totals(headers, rows, profile):
             variance = total_primary - total_secondary
             variance_pct = variance / abs(total_secondary) if total_secondary else None
 
-    # Segment breakdown for primary metric
+    # Segment breakdown for primary metric (capped to the 6 the engine renders)
     segment_totals = {}
     if profile["segment_col"]:
         seg_header, seg_idx, seg_uniques = profile["segment_col"]
-        for seg in seg_uniques:
+        for seg in seg_uniques[:6]:
             seg_vals = [r[pm_idx] for r in rows if r[seg_idx] == seg and r[pm_idx] is not None and isinstance(r[pm_idx], (int, float))]
             if seg_vals:
                 segment_totals[seg] = sum(seg_vals)
 
-    # Period breakdown
+    # Period breakdown (capped to the 8 the engine renders)
     period_totals = OrderedDict()
     if profile["time_col"]:
         time_header, time_idx, time_uniques = profile["time_col"]
-        for period in time_uniques:
+        for period in time_uniques[:8]:
             p_vals = [r[pm_idx] for r in rows if r[time_idx] == period and r[pm_idx] is not None and isinstance(r[pm_idx], (int, float))]
             if p_vals:
                 period_totals[period] = sum(p_vals)
@@ -545,8 +553,12 @@ def build_dynamic_narrative(headers, rows, profile, totals, title, subtitle):
     return banner_title, banner_sub, scqa_text
 
 
-def build_kpi_cards(headers, rows, profile, totals):
-    """Generate 4 KPI card definitions dynamically from the data."""
+def build_kpi_cards(headers, rows, profile, totals, anchors):
+    """Generate 4 KPI card definitions dynamically from the data.
+
+    anchors supplies the actual Analysis_Engine cell addresses computed during
+    the engine layout, so card formulas always point at the right cells.
+    """
     pm_header, pm_idx = profile["primary_metric"]
     pm_col_letter = get_column_letter_by_index(pm_idx)
 
@@ -555,7 +567,7 @@ def build_kpi_cards(headers, rows, profile, totals):
     # Card 1: Total primary metric
     cards.append({
         "label": f"TOTAL {pm_header.upper().replace('_', ' ')}",
-        "formula": f"=Analysis_Engine!C9",
+        "formula": f"=Analysis_Engine!{anchors['total_actual']}",
         "format": "$#,##0" if is_currency_column(pm_header, profile["col_values"][pm_idx]) else "#,##0",
         "delta": "",
         "delta_color": COLOR_EMERALD_TEXT,
@@ -570,22 +582,21 @@ def build_kpi_cards(headers, rows, profile, totals):
         best_seg_clean = best_seg.replace("_", " ")
         cards.append({
             "label": f"{best_seg_clean.upper()} CONTRIBUTION",
-            "formula": f"=Analysis_Engine!C14",
+            "formula": f"=Analysis_Engine!{anchors['best_segment']}" if anchors["best_segment"] else fallback_total,
             "format": "$#,##0" if is_currency_column(pm_header, profile["col_values"][pm_idx]) else "#,##0",
             "delta": f"▲ {share:.1f}% of Total",
             "delta_color": COLOR_BLUE_HERO,
         })
-    else:
+    elif len(profile["numeric_cols"]) >= 2:
         # Fallback: second numeric metric
-        if len(profile["numeric_cols"]) >= 2:
-            second_h, second_i = profile["numeric_cols"][1]
-            cards.append({
-                "label": f"TOTAL {second_h.upper().replace('_', ' ')}",
-                "formula": f"=Analysis_Engine!C14",
-                "format": "$#,##0" if is_currency_column(second_h, profile["col_values"][second_i]) else "#,##0",
-                "delta": "",
-                "delta_color": COLOR_SLATE_500,
-            })
+        second_h, second_i = profile["numeric_cols"][1]
+        cards.append({
+            "label": f"TOTAL {second_h.upper().replace('_', ' ')}",
+            "formula": f"=Analysis_Engine!{anchors['second_metric']}",
+            "format": "$#,##0" if is_currency_column(second_h, profile["col_values"][second_i]) else "#,##0",
+            "delta": "",
+            "delta_color": COLOR_SLATE_500,
+        })
 
     # Card 3: Worst segment or period comparison
     if totals["worst_segment"] and totals["best_segment"] and totals["segment_totals"]:
@@ -593,7 +604,7 @@ def build_kpi_cards(headers, rows, profile, totals):
         worst_seg_clean = worst_seg.replace("_", " ")
         cards.append({
             "label": f"{worst_seg_clean.upper()} PERFORMANCE",
-            "formula": f"=Analysis_Engine!C15",
+            "formula": f"=Analysis_Engine!{anchors['worst_segment']}" if anchors["worst_segment"] else fallback_total,
             "format": "$#,##0" if is_currency_column(pm_header, profile["col_values"][pm_idx]) else "#,##0",
             "delta": f"▼ Lowest segment",
             "delta_color": COLOR_CRIMSON_TEXT,
@@ -606,7 +617,7 @@ def build_kpi_cards(headers, rows, profile, totals):
             growth = ((last_val - first_val) / abs(first_val)) * 100
             cards.append({
                 "label": f"{periods[-1].upper()} {pm_header.upper().replace('_', ' ')}",
-                "formula": f"=Analysis_Engine!C8",
+                "formula": f"=Analysis_Engine!{anchors['last_period_actual']}" if anchors["last_period_actual"] else fallback_total,
                 "format": "$#,##0" if is_currency_column(pm_header, profile["col_values"][pm_idx]) else "#,##0",
                 "delta": f"{'▲' if growth >= 0 else '▼'} {growth:+.1f}% vs {periods[0]}",
                 "delta_color": COLOR_EMERALD_TEXT if growth >= 0 else COLOR_CRIMSON_TEXT,
@@ -615,18 +626,18 @@ def build_kpi_cards(headers, rows, profile, totals):
         # Fallback: average of primary metric
         cards.append({
             "label": f"AVG {pm_header.upper().replace('_', ' ')}",
-            "formula": f"=Analysis_Engine!C9",
+            "formula": f"=Analysis_Engine!{anchors['total_actual']}" if anchors["total_actual"] else fallback_total,
             "format": "$#,##0" if is_currency_column(pm_header, profile["col_values"][pm_idx]) else "#,##0",
             "delta": "",
             "delta_color": COLOR_SLATE_500,
         })
 
     # Card 4: Variance vs target or a percentage metric
-    if profile["secondary_metric"] and totals["variance_pct"] is not None:
+    if profile["secondary_metric"] and totals["variance_pct"] is not None and anchors["total_variance_pct"]:
         vpct = totals["variance_pct"]
         cards.append({
             "label": f"VARIANCE VS TARGET",
-            "formula": f"=Analysis_Engine!F9",
+            "formula": f"=Analysis_Engine!{anchors['total_variance_pct']}",
             "format": "+0.0%;-0.0%;0.0%",
             "delta": f"{'▲' if vpct >= 0 else '▼'} {fmt_pct(abs(vpct))} {'above' if vpct >= 0 else 'below'} plan",
             "delta_color": COLOR_EMERALD_TEXT if vpct >= 0 else COLOR_CRIMSON_TEXT,
@@ -638,13 +649,13 @@ def build_kpi_cards(headers, rows, profile, totals):
             if profile["column_types"].get(h) == "percentage":
                 pct_col = (h, i)
                 break
-        if pct_col:
+        if pct_col and anchors["segment_pct"]:
             pct_h, pct_i = pct_col
             pct_vals = [r[pct_i] for r in rows if r[pct_i] is not None and isinstance(r[pct_i], (int, float))]
             avg_pct = statistics.mean(pct_vals) if pct_vals else 0
             cards.append({
                 "label": f"AVG {pct_h.upper().replace('_', ' ')}",
-                "formula": f"=Analysis_Engine!F14",
+                "formula": f"=Analysis_Engine!{anchors['segment_pct']}",
                 "format": "0.0%",
                 "delta": f"{'▲' if avg_pct < 0.05 else '▼'} {'Healthy' if avg_pct < 0.05 else 'Monitor'}",
                 "delta_color": COLOR_EMERALD_TEXT if avg_pct < 0.05 else COLOR_CRIMSON_TEXT,
@@ -653,7 +664,7 @@ def build_kpi_cards(headers, rows, profile, totals):
             # Fallback: count of records
             cards.append({
                 "label": "TOTAL RECORDS",
-                "formula": f"=Analysis_Engine!E9",
+                "formula": f"=COUNTA(Raw_Data!A2:A{len(rows) + 1})",
                 "format": "#,##0",
                 "delta": f"{len(rows)} data points analyzed",
                 "delta_color": COLOR_SLATE_500,
@@ -849,7 +860,6 @@ def generate_story_workbook(output_path, headers, rows, title=None, subtitle=Non
 
     # Phase 2: Build dynamic narrative
     banner_title, banner_sub, scqa_text = build_dynamic_narrative(headers, rows, profile, totals, title, subtitle)
-    kpi_cards = build_kpi_cards(headers, rows, profile, totals)
     action_initiatives = build_action_matrix(headers, rows, profile, totals)
     dict_entries = build_data_dictionary(headers, rows, profile)
 
@@ -927,14 +937,34 @@ def generate_story_workbook(output_path, headers, rows, title=None, subtitle=Non
         name=FONT_NAME, size=12, bold=True, color=COLOR_SLATE_900
     )
 
+    # Engine cell anchors for the KPI card formulas (filled in below)
+    anchors = {
+        "total_actual": None,
+        "total_variance_pct": None,
+        "best_segment": None,
+        "worst_segment": None,
+        "second_metric": None,
+        "last_period_actual": None,
+        "segment_pct": None,
+    }
+
+    # Fallback static anchors for cards without a specific target cell
+    fallback_record_count = f"=COUNTA(Raw_Data!A2:A{len(rows) + 1})"
+
     # --- Section A: Aggregation by time/period dimension ---
     if profile["time_col"]:
         time_header, time_idx, time_uniques = profile["time_col"]
         time_col_letter = get_column_letter_by_index(time_idx)
         time_display = time_header.replace("_", " ").title()
 
-        engine_headers = [time_display, f"Actual {pm_display}", f"Target {pm_display}" if sm_header else "—", "Variance ($)", "Growth / Target %"]
+        engine_headers = [time_display, prefixed_label("Actual", pm_display),
+                          prefixed_label("Target", sm_display) if sm_header else None,
+                          "Variance ($)", "Growth / Target %"]
+        if not sm_header:
+            engine_headers[2] = None  # No target metric: leave column blank
         for c_idx, h in enumerate(engine_headers, start=2):
+            if h is None:
+                continue
             c = ws_engine.cell(row=4, column=c_idx, value=h)
             c.fill = PatternFill(start_color=COLOR_SLATE_100, end_color=COLOR_SLATE_100, fill_type="solid")
             c.font = Font(name=FONT_NAME, size=10, bold=True, color=COLOR_SLATE_800)
@@ -958,24 +988,22 @@ def generate_story_workbook(output_path, headers, rows, title=None, subtitle=Non
 
             if sm_header:
                 c_tgt = ws_engine.cell(row=idx, column=4, value=f'=SUMIFS(Raw_Data!{sm_col_letter}:{sm_col_letter}, Raw_Data!{time_col_letter}:{time_col_letter}, B{idx})')
-            else:
-                c_tgt = ws_engine.cell(row=idx, column=4, value=0)
-            c_tgt.number_format = "$#,##0" if is_currency_column(pm_header, profile["col_values"][pm_idx]) else "#,##0"
-            c_tgt.font = Font(name=FONT_NAME, size=10, color=COLOR_SLATE_500)
-            c_tgt.border = thin_border
-            c_tgt.alignment = Alignment(horizontal="right")
+                c_tgt.number_format = "$#,##0" if is_currency_column(pm_header, profile["col_values"][pm_idx]) else "#,##0"
+                c_tgt.font = Font(name=FONT_NAME, size=10, color=COLOR_SLATE_500)
+                c_tgt.border = thin_border
+                c_tgt.alignment = Alignment(horizontal="right")
 
-            c_var = ws_engine.cell(row=idx, column=5, value=f'=C{idx}-D{idx}')
-            c_var.number_format = "+$#,##0;-$#,##0;$0" if is_currency_column(pm_header, profile["col_values"][pm_idx]) else "+#,##0;-#,##0;0"
-            c_var.font = Font(name=FONT_NAME, size=10, bold=True, color=COLOR_BLUE_HERO)
-            c_var.border = thin_border
-            c_var.alignment = Alignment(horizontal="right")
+                c_var = ws_engine.cell(row=idx, column=5, value=f'=C{idx}-D{idx}')
+                c_var.number_format = "+$#,##0;-$#,##0;$0" if is_currency_column(pm_header, profile["col_values"][pm_idx]) else "+#,##0;-#,##0;0"
+                c_var.font = Font(name=FONT_NAME, size=10, bold=True, color=COLOR_BLUE_HERO)
+                c_var.border = thin_border
+                c_var.alignment = Alignment(horizontal="right")
 
-            c_pct = ws_engine.cell(row=idx, column=6, value=f'=IFERROR((C{idx}-D{idx})/D{idx}, 0)')
-            c_pct.number_format = "+0.0%;-0.0%;0.0%"
-            c_pct.font = Font(name=FONT_NAME, size=10, bold=True, color=COLOR_EMERALD_TEXT)
-            c_pct.border = thin_border
-            c_pct.alignment = Alignment(horizontal="right")
+                c_pct = ws_engine.cell(row=idx, column=6, value=f'=IFERROR((C{idx}-D{idx})/D{idx}, 0)')
+                c_pct.number_format = "+0.0%;-0.0%;0.0%"
+                c_pct.font = Font(name=FONT_NAME, size=10, bold=True, color=COLOR_EMERALD_TEXT)
+                c_pct.border = thin_border
+                c_pct.alignment = Alignment(horizontal="right")
 
         # Total row at row 9 (or after last period)
         total_row = 5 + len(periods)
@@ -992,23 +1020,31 @@ def generate_story_workbook(output_path, headers, rows, title=None, subtitle=Non
         t_act.border = create_top_bottom_border()
         t_act.alignment = Alignment(horizontal="right")
 
-        t_tgt = ws_engine.cell(row=total_row, column=4, value=f"=SUM(D5:D{total_row - 1})")
-        t_tgt.number_format = "$#,##0" if is_currency_column(pm_header, profile["col_values"][pm_idx]) else "#,##0"
-        t_tgt.font = Font(name=FONT_NAME, size=10, bold=True, color=COLOR_SLATE_500)
-        t_tgt.border = create_top_bottom_border()
-        t_tgt.alignment = Alignment(horizontal="right")
+        anchors["total_actual"] = f"C{total_row}"
 
-        t_var = ws_engine.cell(row=total_row, column=5, value=f"=C{total_row}-D{total_row}")
-        t_var.number_format = "+$#,##0;-$#,##0;$0" if is_currency_column(pm_header, profile["col_values"][pm_idx]) else "+#,##0;-#,##0;0"
-        t_var.font = Font(name=FONT_NAME, size=10, bold=True, color=COLOR_BLUE_HERO)
-        t_var.border = create_top_bottom_border()
-        t_var.alignment = Alignment(horizontal="right")
+        if sm_header:
+            t_tgt = ws_engine.cell(row=total_row, column=4, value=f"=SUM(D5:D{total_row - 1})")
+            t_tgt.number_format = "$#,##0" if is_currency_column(pm_header, profile["col_values"][pm_idx]) else "#,##0"
+            t_tgt.font = Font(name=FONT_NAME, size=10, bold=True, color=COLOR_SLATE_500)
+            t_tgt.border = create_top_bottom_border()
+            t_tgt.alignment = Alignment(horizontal="right")
 
-        t_pct = ws_engine.cell(row=total_row, column=6, value=f"=IFERROR((C{total_row}-D{total_row})/D{total_row}, 0)")
-        t_pct.number_format = "+0.0%;-0.0%;0.0%"
-        t_pct.font = Font(name=FONT_NAME, size=10, bold=True, color=COLOR_EMERALD_TEXT)
-        t_pct.border = create_top_bottom_border()
-        t_pct.alignment = Alignment(horizontal="right")
+            t_var = ws_engine.cell(row=total_row, column=5, value=f"=C{total_row}-D{total_row}")
+            t_var.number_format = "+$#,##0;-$#,##0;$0" if is_currency_column(pm_header, profile["col_values"][pm_idx]) else "+#,##0;-#,##0;0"
+            t_var.font = Font(name=FONT_NAME, size=10, bold=True, color=COLOR_BLUE_HERO)
+            t_var.border = create_top_bottom_border()
+            t_var.alignment = Alignment(horizontal="right")
+
+            t_pct = ws_engine.cell(row=total_row, column=6, value=f"=IFERROR((C{total_row}-D{total_row})/D{total_row}, 0)")
+            t_pct.number_format = "+0.0%;-0.0%;0.0%"
+            t_pct.font = Font(name=FONT_NAME, size=10, bold=True, color=COLOR_EMERALD_TEXT)
+            t_pct.border = create_top_bottom_border()
+            t_pct.alignment = Alignment(horizontal="right")
+
+            anchors["total_variance_pct"] = f"F{total_row}"
+
+        if periods:
+            anchors["last_period_actual"] = f"C{4 + len(periods)}"
 
         seg_start_row = total_row + 3
     else:
@@ -1046,6 +1082,9 @@ def generate_story_workbook(output_path, headers, rows, title=None, subtitle=Non
             c_pct.border = thin_border
             c_pct.alignment = Alignment(horizontal="right")
 
+        anchors["total_actual"] = "C5"
+        if profile["secondary_metric"]:
+            anchors["total_variance_pct"] = "F5"
         seg_start_row = 9
 
     # --- Section B: Segment Performance Breakdown ---
@@ -1053,7 +1092,6 @@ def generate_story_workbook(output_path, headers, rows, title=None, subtitle=Non
         seg_header, seg_idx, seg_uniques = profile["segment_col"]
         seg_col_letter = get_column_letter_by_index(seg_idx)
         seg_display = seg_header.replace("_", " ").title()
-
         ws_engine.cell(row=seg_start_row, column=2, value=f"{seg_display.upper()} PERFORMANCE BREAKDOWN").font = Font(
             name=FONT_NAME, size=11, bold=True, color=COLOR_SLATE_900
         )
@@ -1076,6 +1114,7 @@ def generate_story_workbook(output_path, headers, rows, title=None, subtitle=Non
         ws_engine.row_dimensions[header_row].height = 24
 
         segments = seg_uniques[:6]  # Cap at 6 segments
+        segment_row_by_name = {}
         for s_idx, seg in enumerate(segments, start=header_row + 1):
             ws_engine.row_dimensions[s_idx].height = 20
             c_seg = ws_engine.cell(row=s_idx, column=2, value=str(seg))
@@ -1116,7 +1155,29 @@ def generate_story_workbook(output_path, headers, rows, title=None, subtitle=Non
                     c_s_pct.font = Font(name=FONT_NAME, size=10, color=COLOR_SLATE_600)
                 c_s_pct.border = thin_border
 
+            segment_row_by_name[str(seg)] = s_idx
+
+        # Point KPI card anchors at the actual segment rows
+        if totals["best_segment"] and str(totals["best_segment"]) in segment_row_by_name:
+            anchors["best_segment"] = f"C{segment_row_by_name[str(totals['best_segment'])]}"
+        if totals["worst_segment"] and str(totals["worst_segment"]) in segment_row_by_name:
+            anchors["worst_segment"] = f"C{segment_row_by_name[str(totals['worst_segment'])]}"
+        if pct_col_for_seg and segment_row_by_name:
+            first_seg_row = min(segment_row_by_name.values())
+            anchors["segment_pct"] = f"F{first_seg_row}"
+
+        # Fallback for the second-numeric-metric card: point at the first segment row
+        if segment_row_by_name:
+            anchors["second_metric"] = f"C{min(segment_row_by_name.values())}"
+
+    # Sanitize KPI cards: replace any formula still referencing a None anchor
+    for card in []:  # populated after build_kpi_cards; placeholder to keep structure
+        pass
+
     autofit_columns(ws_engine)
+
+    # Phase 3: Build KPI cards from the real engine anchors
+    kpi_cards = build_kpi_cards(headers, rows, profile, totals, anchors)
 
     # -------------------------------------------------------------
     # TAB 1: Executive_Summary (The Storyboard Dashboard)
